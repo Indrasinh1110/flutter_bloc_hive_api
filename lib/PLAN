@@ -1,0 +1,489 @@
+# Random Meal App - Minimal Boilerplate (BLoC + Hive)
+
+This is a minimal Flutter project scaffold that fetches a random meal from TheMealDB (`https://www.themealdb.com/api/json/v1/1/random.php`) and allows the user to **save (download)** any meal to local storage using **Hive**. It's BLoC-based for the random-fetch flow and uses a simple repository/provider pattern.
+
+---
+
+Project structure (virtual):
+
+lib/
+  ├── main.dart
+  ├── models/meal.dart
+  ├── data/
+  │    ├── api_provider.dart
+  │    └── hive_provider.dart
+  ├── data/repository/meal_repository.dart
+  ├── logic/random_meal_bloc/
+  │    ├── random_meal_bloc.dart
+  │    ├── random_meal_event.dart
+  │    └── random_meal_state.dart
+  └── presentation/
+       ├── screens/home_screen.dart
+       └── screens/saved_screen.dart
+
+pubspec.yaml (add these deps):
+  http: ^0.13.0
+  flutter_bloc: ^8.1.0
+  hive: ^2.2.3
+  hive_flutter: ^1.1.0
+
+--- FILE: lib/models/meal.dart ---
+// Meal model + manual Hive adapter. Stores main fields + ingredients & measures as lists.
+import 'package:hive/hive.dart';
+
+@HiveType(typeId: 0)
+class Meal extends HiveObject {
+  @HiveField(0)
+  final String id;
+
+  @HiveField(1)
+  final String name;
+
+  @HiveField(2)
+  final String category;
+
+  @HiveField(3)
+  final String area;
+
+  @HiveField(4)
+  final String instructions;
+
+  @HiveField(5)
+  final String thumb;
+
+  @HiveField(6)
+  final List<String> ingredients;
+
+  @HiveField(7)
+  final List<String> measures;
+
+  @HiveField(8)
+  final String source;
+
+  Meal({
+    required this.id,
+    required this.name,
+    required this.category,
+    required this.area,
+    required this.instructions,
+    required this.thumb,
+    required this.ingredients,
+    required this.measures,
+    required this.source,
+  });
+
+  factory Meal.fromJson(Map<String, dynamic> json) {
+    List<String> ingredients = [];
+    List<String> measures = [];
+    for (int i = 1; i <= 20; i++) {
+      final ing = json['strIngredient\$i'];
+      final meas = json['strMeasure\$i'];
+      if (ing != null && ing.toString().trim().isNotEmpty) {
+        ingredients.add(ing.toString());
+        measures.add((meas ?? '').toString());
+      }
+    }
+    return Meal(
+      id: json['idMeal'] ?? DateTime.now().toIso8601String(),
+      name: json['strMeal'] ?? 'Unknown',
+      category: json['strCategory'] ?? '',
+      area: json['strArea'] ?? '',
+      instructions: json['strInstructions'] ?? '',
+      thumb: json['strMealThumb'] ?? '',
+      ingredients: ingredients,
+      measures: measures,
+      source: json['strSource'] ?? '',
+    );
+  }
+}
+
+class MealAdapter extends TypeAdapter<Meal> {
+  @override
+  final int typeId = 0;
+
+  @override
+  Meal read(BinaryReader reader) {
+    final n = reader.readByte();
+    final fields = <int, dynamic>{};
+    for (var i = 0; i < n; i++) {
+      fields[reader.readByte()] = reader.read();
+    }
+    return Meal(
+      id: fields[0] as String,
+      name: fields[1] as String,
+      category: fields[2] as String,
+      area: fields[3] as String,
+      instructions: fields[4] as String,
+      thumb: fields[5] as String,
+      ingredients: (fields[6] as List).cast<String>(),
+      measures: (fields[7] as List).cast<String>(),
+      source: fields[8] as String,
+    );
+  }
+
+  @override
+  void write(BinaryWriter writer, Meal obj) {
+    writer
+      ..writeByte(9)
+      ..writeByte(0)
+      ..write(obj.id)
+      ..writeByte(1)
+      ..write(obj.name)
+      ..writeByte(2)
+      ..write(obj.category)
+      ..writeByte(3)
+      ..write(obj.area)
+      ..writeByte(4)
+      ..write(obj.instructions)
+      ..writeByte(5)
+      ..write(obj.thumb)
+      ..writeByte(6)
+      ..write(obj.ingredients)
+      ..writeByte(7)
+      ..write(obj.measures)
+      ..writeByte(8)
+      ..write(obj.source);
+  }
+}
+
+--- FILE: lib/data/api_provider.dart ---
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import '../models/meal.dart';
+
+class ApiProvider {
+  static const String randomUrl = 'https://www.themealdb.com/api/json/v1/1/random.php';
+
+  Future<Meal> fetchRandomMeal() async {
+    final uri = Uri.parse(randomUrl);
+    final res = await http.get(uri);
+    if (res.statusCode == 200) {
+      final Map<String, dynamic> body = json.decode(res.body);
+      final List meals = body['meals'] ?? [];
+      if (meals.isNotEmpty) {
+        return Meal.fromJson(meals[0]);
+      }
+      throw Exception('No meal found');
+    } else {
+      throw Exception('Failed to fetch meal: ${res.statusCode}');
+    }
+  }
+}
+
+--- FILE: lib/data/hive_provider.dart ---
+import 'package:hive/hive.dart';
+import '../models/meal.dart';
+
+class HiveProvider {
+  static const String boxName = 'meals_box';
+
+  Future<void> saveMeal(Meal meal) async {
+    final box = await Hive.openBox<Meal>(boxName);
+    await box.put(meal.id, meal);
+    await box.close();
+  }
+
+  Future<List<Meal>> getAllMeals() async {
+    final box = await Hive.openBox<Meal>(boxName);
+    final list = box.values.toList().cast<Meal>();
+    await box.close();
+    return list;
+  }
+
+  Future<void> deleteMeal(String id) async {
+    final box = await Hive.openBox<Meal>(boxName);
+    await box.delete(id);
+    await box.close();
+  }
+
+  Future<bool> exists(String id) async {
+    final box = await Hive.openBox<Meal>(boxName);
+    final result = box.containsKey(id);
+    await box.close();
+    return result;
+  }
+}
+
+--- FILE: lib/data/repository/meal_repository.dart ---
+import '../api_provider.dart';
+import '../hive_provider.dart';
+import '../../models/meal.dart';
+
+class MealRepository {
+  final ApiProvider apiProvider;
+  final HiveProvider hiveProvider;
+
+  MealRepository({required this.apiProvider, required this.hiveProvider});
+
+  Future<Meal> getRandomMeal() => apiProvider.fetchRandomMeal();
+  Future<void> saveMeal(Meal meal) => hiveProvider.saveMeal(meal);
+  Future<List<Meal>> getSavedMeals() => hiveProvider.getAllMeals();
+  Future<void> deleteMeal(String id) => hiveProvider.deleteMeal(id);
+  Future<bool> exists(String id) => hiveProvider.exists(id);
+}
+
+--- FILE: lib/logic/random_meal_bloc/random_meal_event.dart ---
+import '../../models/meal.dart';
+
+abstract class RandomMealEvent {}
+class FetchRandomMeal extends RandomMealEvent {}
+class SaveMealEvent extends RandomMealEvent {
+  final Meal meal;
+  SaveMealEvent(this.meal);
+}
+
+--- FILE: lib/logic/random_meal_bloc/random_meal_state.dart ---
+import '../../models/meal.dart';
+
+abstract class RandomMealState {}
+class RandomMealInitial extends RandomMealState {}
+class RandomMealLoading extends RandomMealState {}
+class RandomMealLoaded extends RandomMealState {
+  final Meal meal;
+  final bool saved;
+  RandomMealLoaded(this.meal, {this.saved = false});
+}
+class RandomMealError extends RandomMealState {
+  final String message;
+  RandomMealError(this.message);
+}
+
+--- FILE: lib/logic/random_meal_bloc/random_meal_bloc.dart ---
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'random_meal_event.dart';
+import 'random_meal_state.dart';
+import '../../data/repository/meal_repository.dart';
+
+class RandomMealBloc extends Bloc<RandomMealEvent, RandomMealState> {
+  final MealRepository repository;
+  RandomMealBloc({required this.repository}) : super(RandomMealInitial()) {
+    on<FetchRandomMeal>(_onFetch);
+    on<SaveMealEvent>(_onSave);
+  }
+
+  Future<void> _onFetch(FetchRandomMeal event, Emitter emit) async {
+    emit(RandomMealLoading());
+    try {
+      final meal = await repository.getRandomMeal();
+      final isSaved = await repository.exists(meal.id);
+      emit(RandomMealLoaded(meal, saved: isSaved));
+    } catch (e) {
+      emit(RandomMealError(e.toString()));
+    }
+  }
+
+  Future<void> _onSave(SaveMealEvent event, Emitter emit) async {
+    if (state is RandomMealLoaded) {
+      try {
+        await repository.saveMeal(event.meal);
+        emit(RandomMealLoaded(event.meal, saved: true));
+      } catch (e) {
+        emit(RandomMealError(e.toString()));
+      }
+    }
+  }
+}
+
+--- FILE: lib/presentation/screens/home_screen.dart ---
+import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import '../../logic/random_meal_bloc/random_meal_bloc.dart';
+import '../../logic/random_meal_bloc/random_meal_event.dart';
+import '../../logic/random_meal_bloc/random_meal_state.dart';
+import '../../presentation/screens/saved_screen.dart';
+
+class HomeScreen extends StatelessWidget {
+  const HomeScreen({Key? key}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final bloc = context.read<RandomMealBloc>();
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Random Meal'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.bookmark),
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SavedScreen())),
+          ),
+        ],
+      ),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(12.0),
+          child: Column(
+            children: [
+              Expanded(
+                child: BlocBuilder<RandomMealBloc, RandomMealState>(
+                  builder: (context, state) {
+                    if (state is RandomMealLoading) return const Center(child: CircularProgressIndicator());
+                    if (state is RandomMealError) return Center(child: Text('Error: \${state.message}'));
+                    if (state is RandomMealLoaded) {
+                      final meal = state.meal;
+                      return SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (meal.thumb.isNotEmpty)
+                              Image.network(meal.thumb, width: double.infinity, height: 220, fit: BoxFit.cover),
+                            const SizedBox(height: 12),
+                            Text(meal.name, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                            const SizedBox(height: 6),
+                            Text('${meal.category} • ${meal.area}'),
+                            const SizedBox(height: 12),
+                            const Text('Ingredients:', style: TextStyle(fontWeight: FontWeight.bold)),
+                            ...List.generate(meal.ingredients.length, (i) => Text('- \${meal.ingredients[i]}: \${meal.measures[i]}')),
+                            const SizedBox(height: 12),
+                            const Text('Instructions:', style: TextStyle(fontWeight: FontWeight.bold)),
+                            Text(meal.instructions),
+                          ],
+                        ),
+                      );
+                    }
+                    return const Text('Press Refresh to load a random meal');
+                  },
+                ),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  ElevatedButton.icon(
+                    onPressed: () => bloc.add(FetchRandomMeal()),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Refresh'),
+                  ),
+                  BlocBuilder<RandomMealBloc, RandomMealState>(
+                    builder: (context, state) {
+                      final canSave = state is RandomMealLoaded && !state.saved;
+                      return ElevatedButton.icon(
+                        onPressed: canSave
+                            ? () => bloc.add(SaveMealEvent((state as RandomMealLoaded).meal))
+                            : null,
+                        icon: const Icon(Icons.download),
+                        label: Text(state is RandomMealLoaded && state.saved ? 'Saved' : 'Download'),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+--- FILE: lib/presentation/screens/saved_screen.dart ---
+import 'package:flutter/material.dart';
+import '../../data/hive_provider.dart';
+import '../../data/repository/meal_repository.dart';
+import '../../data/api_provider.dart';
+import '../../models/meal.dart';
+
+class SavedScreen extends StatefulWidget {
+  const SavedScreen({Key? key}) : super(key: key);
+
+  @override
+  State<SavedScreen> createState() => _SavedScreenState();
+}
+
+class _SavedScreenState extends State<SavedScreen> {
+  final repo = MealRepository(apiProvider: ApiProvider(), hiveProvider: HiveProvider());
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Saved Meals')),
+      body: FutureBuilder<List<Meal>>(
+        future: repo.getSavedMeals(),
+        builder: (context, snap) {
+          if (snap.connectionState != ConnectionState.done) return const Center(child: CircularProgressIndicator());
+          final list = snap.data ?? [];
+          if (list.isEmpty) return const Center(child: Text('No saved meals yet'));
+          return ListView.builder(
+            itemCount: list.length,
+            itemBuilder: (context, i) {
+              final meal = list[i];
+              return ListTile(
+                leading: meal.thumb.isNotEmpty ? Image.network(meal.thumb, width: 60, height: 60, fit: BoxFit.cover) : null,
+                title: Text(meal.name),
+                subtitle: Text('${meal.category} • ${meal.area}'),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete),
+                  onPressed: () async {
+                    await repo.deleteMeal(meal.id);
+                    setState(() {});
+                  },
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+--- FILE: lib/main.dart ---
+import 'package:flutter/material.dart';
+import 'package:hive_flutter/hive_flutter.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+
+import 'models/meal.dart';
+import 'data/api_provider.dart';
+import 'data/hive_provider.dart';
+import 'data/repository/meal_repository.dart';
+import 'logic/random_meal_bloc/random_meal_bloc.dart';
+import 'presentation/screens/home_screen.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Hive.initFlutter();
+  Hive.registerAdapter(MealAdapter());
+  await Hive.openBox<Meal>(HiveProvider.boxName);
+
+  final apiProvider = ApiProvider();
+  final hiveProvider = HiveProvider();
+  final repo = MealRepository(apiProvider: apiProvider, hiveProvider: hiveProvider);
+
+  runApp(MyApp(repo: repo));
+}
+
+class MyApp extends StatelessWidget {
+  final MealRepository repo;
+  const MyApp({required this.repo, Key? key}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    return RepositoryProvider.value(
+      value: repo,
+      child: BlocProvider(
+        create: (_) => RandomMealBloc(repository: repo)..add(FetchRandomMeal()),
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          title: 'Random Meal Demo',
+          theme: ThemeData(primarySwatch: Colors.green),
+          home: const HomeScreen(),
+        ),
+      ),
+    );
+  }
+}
+
+--- README ---
+Quick run steps:
+1. Create a new Flutter project and paste these files under `lib/` (matching folders).
+2. Add dependencies to `pubspec.yaml` and run `flutter pub get`.
+3. Run the app: `flutter run`.
+
+Demo tips:
+- Press **Refresh** to get a new random meal from TheMealDB.
+- Press **Download** to save the meal locally (Hive). The button disables after saving.
+- Open the **bookmark** icon (top-right) to view saved meals and delete them.
+
+Notes:
+- No API key is required.
+- Manual Hive adapter is included, so **no build_runner** needed.
+
+--- END ---
